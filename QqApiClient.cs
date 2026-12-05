@@ -164,7 +164,17 @@ namespace AuralDesk
         public string AlbumMid { get; init; } = "";
         public string Duration { get; init; } = "";
         public int SongType { get; init; }
-        public string MediaMid { get; init; } = "";
+        public string MediaMid { get; set; } = "";
+        public int IndexCd { get; init; }
+        public int IndexAlbum { get; init; }
+        public bool HasFileMeta { get; set; }
+        public long SizeHires { get; set; }
+        public int HiresSample { get; set; }
+        public int HiresBitdepth { get; set; }
+        public long SizeFlac { get; set; }
+
+        /// <summary>元数据是否明确表明存在 Hi-Res 音源。</summary>
+        public bool HasHiRes => SizeHires > 0 || HiresSample > 0 || HiresBitdepth > 0;
 
         /// <summary>专辑封面 URL（150x150，列表缩略图用）。</summary>
         public string CoverUrl => string.IsNullOrEmpty(AlbumMid)
@@ -643,6 +653,50 @@ namespace AuralDesk
             }
         }
 
+        /// <summary>补充拉取单曲的 file 元数据（搜索等接口不带 file 字段时，用于确认是否存在 Hi-Res/无损音源）。</summary>
+        public async Task PopulateSongFileMetaAsync(QqSongItem song)
+        {
+            if (song.HasFileMeta || string.IsNullOrEmpty(song.Mid)) return;
+            try
+            {
+                using var doc = await GetJsonAsync("/song/" + Uri.EscapeDataString(song.Mid) + "/detail");
+                var d = doc.RootElement.GetProperty("data");
+                var track = d.TryGetProperty("track", out var t) ? t
+                    : (d.TryGetProperty("track_info", out var t2) ? t2 : d);
+                if (track.ValueKind == JsonValueKind.Object && track.TryGetProperty("file", out var file) &&
+                    file.ValueKind == JsonValueKind.Object)
+                {
+                    ApplyFileMeta(song, file);
+                }
+            }
+            catch
+            {
+                // 补查失败则维持 HasFileMeta = false，下载时退回完整音质探测链
+            }
+        }
+
+        private static void ApplyFileMeta(QqSongItem song, JsonElement file)
+        {
+            var mm = GetStr(file, "media_mid") ?? "";
+            if (!string.IsNullOrEmpty(mm))
+                song.MediaMid = mm;
+            var sizeHires = GetLong(file, "size_hires");
+            var hiresSample = GetInt(file, "hires_sample");
+            var hiresBit = GetInt(file, "hires_bitdepth");
+            var sizeFlac = GetLong(file, "size_flac");
+            var size320 = GetLong(file, "size_320mp3");
+            var size128 = GetLong(file, "size_128mp3");
+            if (!string.IsNullOrEmpty(mm) || sizeHires > 0 || hiresSample > 0 || hiresBit > 0 ||
+                sizeFlac > 0 || size320 > 0 || size128 > 0)
+            {
+                song.SizeHires = sizeHires;
+                song.HiresSample = hiresSample;
+                song.HiresBitdepth = hiresBit;
+                song.SizeFlac = sizeFlac;
+                song.HasFileMeta = true;
+            }
+        }
+
         /// <summary>通过歌曲 MID 解析数字歌曲 ID（恢复的队列项可能缺 ID），失败返回 0。</summary>
         public async Task<long> ResolveSongIdAsync(string mid)
         {
@@ -775,7 +829,7 @@ namespace AuralDesk
         /// </summary>
         /// <param name="progress">进度回调（已下载字节, 总字节），从后台线程触发。</param>
         public async Task<byte[]?> DownloadSegmentedAsync(
-            string url, int threads = 10, Action<long, long>? progress = null)
+            string url, int threads = 6, Action<long, long>? progress = null)
         {
             if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                 url = "https://dl.stream.qqmusic.qq.com/" + url;
@@ -1092,7 +1146,7 @@ namespace AuralDesk
                     singer = string.Join(" / ", singers.EnumerateArray()
                         .Select(s => GetStr(s, "name"))
                         .Where(n => !string.IsNullOrEmpty(n)));
-                result.Add(new QqSongItem
+                var itemObj = new QqSongItem
                 {
                     Mid = mid,
                     Id = GetLong(item, "id"),
@@ -1104,10 +1158,12 @@ namespace AuralDesk
                     AlbumMid = item.TryGetProperty("album", out var album2) ? GetStr(album2, "mid") ?? "" : "",
                     Duration = FormatDuration(GetInt(item, "interval")),
                     SongType = GetInt(item, "type"),
-                    MediaMid = item.TryGetProperty("file", out var file)
-                        ? GetStr(file, "media_mid") ?? ""
-                        : ""
-                });
+                    IndexCd = GetInt(item, "index_cd"),
+                    IndexAlbum = GetInt(item, "index_album")
+                };
+                if (item.TryGetProperty("file", out var file) && file.ValueKind == JsonValueKind.Object)
+                    ApplyFileMeta(itemObj, file);
+                result.Add(itemObj);
             }
             return result;
         }

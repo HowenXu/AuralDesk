@@ -1,15 +1,17 @@
 using System;
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
 namespace AuralDesk
 {
     /// <summary>
-    /// 系统音频输出（默认播放设备，NAudio WaveOutEvent + MediaFoundationReader，
-    /// Win10 下支持 mp3/flac/m4a/ogg 等常见格式）。
+    /// 系统音频输出（默认播放设备，优先使用 WASAPI 共享模式自动协商采样率/重采样，
+    /// 避免 MME WaveOutEvent 在 48k/96kHz 音轨与 44.1kHz 设备之间时钟错配导致慢放；
+    /// 不可用时再自动回退 WaveOutEvent）。
     /// </summary>
     public sealed class SystemAudioPlayer : IDisposable
     {
-        private WaveOutEvent? output;
+        private IWavePlayer? output;
         private MediaFoundationReader? reader;
 
         public bool HasFile { get; private set; }
@@ -34,8 +36,7 @@ namespace AuralDesk
             Stop();
             HasFile = true;
             reader = new MediaFoundationReader(path);
-            output = new WaveOutEvent();
-            output.Init(reader);
+            output = CreateAndInitOutput(reader);
             output.PlaybackStopped += (s, e) =>
             {
                 // 只响应当前设备的停止事件；旧设备（已被替换）的延迟回调忽略
@@ -44,6 +45,24 @@ namespace AuralDesk
                 PlaybackStopped?.Invoke();
             };
             IsPlaying = false;
+        }
+
+        private static IWavePlayer CreateAndInitOutput(MediaFoundationReader src)
+        {
+            WasapiOut? wasapi = null;
+            try
+            {
+                wasapi = new WasapiOut(AudioClientShareMode.Shared, true, 100);
+                wasapi.Init(src);
+                return wasapi;
+            }
+            catch
+            {
+                try { wasapi?.Dispose(); } catch { }
+                var waveOut = new WaveOutEvent();
+                waveOut.Init(src);
+                return waveOut;
+            }
         }
 
         /// <summary>继续播放已加载的文件。</summary>

@@ -128,6 +128,9 @@ class File(Response):
     size_128mp3: int = 0
     size_320mp3: int = 0
     size_flac: int = 0
+    size_hires: int = 0
+    hires_sample: int = 0
+    hires_bitdepth: int = 0
     size_dts: int = 0
     size_try: int = 0
     try_begin: int = 0

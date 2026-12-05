@@ -115,6 +115,7 @@ namespace AuralDesk
         private readonly ObservableCollection<QqPlaylistItem> qqPlaylists = new();
         private string qqTab = "fav";
         private bool qqViewEnteredOnce;
+        private int qqListGeneration;
         private List<QqSongItem> qqSongsFull = new();
         private readonly ObservableCollection<QqHomeCard> qqHomeCards = new();
         private int qqPage = 1;
@@ -139,6 +140,8 @@ namespace AuralDesk
         private string qqBackTarget = "home";
         private bool qqSearchLoading;
         private int qqSingerPage = 1;
+        private bool qqSingerHasMore;
+        private readonly HashSet<string> qqSingerShownMids = new(StringComparer.OrdinalIgnoreCase);
         private int qqSingerAlbumPage = 1;
         private bool qqSingerAlbumsAllLoaded;
         private bool qqSingerLoading;
@@ -152,6 +155,8 @@ namespace AuralDesk
         private readonly List<QqSongInfo> qqSongCache = new();
         private readonly object qqSongLock = new();
         private readonly Dictionary<string, double> qqDownloadProgress = new();
+        // 同一时刻对同一首 mid 的播放与预缓存共享一次下载任务，避免并发写冲突和重复请求
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<(string File, string QualityName)?>> inflightDownloads = new();
         // 并发下载时多首歌可能同时取同一张专辑封面，用线程安全字典
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte[]?> coverBytesCache = new();
         /// <summary>主页推荐卡片。</summary>
@@ -3260,19 +3265,28 @@ namespace AuralDesk
                 case "playlists":
                     QqPlaylistScroller.Visibility = Visibility.Visible;
                     qqBackTarget = "home"; // 歌单列表的上一级是主页
-                    _ = LoadQqPlaylistsAsync();
+                    qqTab = "playlists";
+                    QqListTitle.Text = Lang.T("我的歌单");
+                    QqListCountText.Text = "";
+                    if (qqPlaylists.Count == 0)
+                        _ = LoadQqPlaylistsAsync();
                     break;
                 case "favalbums":
                     QqAlbumScroller.Visibility = Visibility.Visible;
                     qqBackTarget = "home"; // 收藏专辑列表的上一级是主页
-                    _ = LoadQqFavAlbumsAsync();
+                    QqListTitle.Text = Lang.T("收藏的专辑");
+                    QqListCountText.Text = qqAlbums.Count > 0
+                        ? string.Format(Lang.F("{0} 张专辑"), qqAlbums.Count)
+                        : "";
+                    if (qqAlbums.Count == 0)
+                        _ = LoadQqFavAlbumsAsync();
                     break;
                 case "singer":
                     QqSingerView.Visibility = Visibility.Visible;
                     qqBackTarget = "search"; // 歌手页的上一级是搜索
-                    if (currentSingerTab == "songs")
+                    if (currentSingerTab == "songs" && qqSingerSongs.Count == 0)
                         _ = LoadSingerSongsAsync(reset: true);
-                    else
+                    else if (currentSingerTab != "songs" && qqSingerAlbums.Count == 0)
                         _ = LoadSingerAlbumsAsync(reset: true);
                     break;
                 case "search":
@@ -3341,11 +3355,14 @@ namespace AuralDesk
         /// <summary>进入沉浸刷歌模式：清空列表，循环拉取猜你喜欢持续加载。</summary>
         private async Task EnterRadarModeAsync()
         {
+            qqListGeneration++;
             qqTab = "radar";
             radarHasMore = true;
             radarLoading = false;
             qqSongs.Clear();
+            qqSongsFull.Clear();
             qqShownMids.Clear();
+            QqFilterBox.Text = "";
             QqEmptyHint.Visibility = Visibility.Collapsed;
             QqListTitle.Text = Lang.T("猜你喜欢·沉浸刷歌");
             QqListCountText.Text = "";
@@ -3357,26 +3374,21 @@ namespace AuralDesk
         {
             if (radarLoading) return;
             radarLoading = true;
+            var gen = qqListGeneration;
             try
             {
                 var data = await qqApi.GetGuessRecommendAsync();
+                if (gen != qqListGeneration || qqTab != "radar") return;
                 var songs = QqApiClient.ParseSongs(data);
-                var added = 0;
-                foreach (var song in songs)
-                {
-                    if (!qqShownMids.Add(song.Mid)) continue;
-                    qqSongs.Add(song);
-                    added++;
-                }
-                QqListCountText.Text = string.Format(Lang.F("已加载 {0} 首"), qqSongs.Count);
-                QqFilterBox.Text = "";
-                SyncQqSongsFull();
-                radarHasMore = true; // 猜你喜欢无限供应，始终可续
-                LogQqDebug(string.Format(Lang.F("猜你喜欢沉浸刷歌：新增 {0} 首，共 {1} 首"), added, qqSongs.Count));
+                var added = AppendQqSongsToModel(songs, reset: false);
+                QqListCountText.Text = string.Format(Lang.F("已加载 {0} 首"), qqSongsFull.Count);
+                radarHasMore = songs.Count > 0;
+                LogQqDebug(string.Format(Lang.F("猜你喜欢沉浸刷歌：新增 {0} 首，共 {1} 首"), added, qqSongsFull.Count));
             }
             catch (Exception ex)
             {
-                SetQqStatus(false, Lang.T("加载沉浸刷歌失败：") + ex.Message);
+                if (gen == qqListGeneration && qqTab == "radar")
+                    SetQqStatus(false, Lang.T("加载沉浸刷歌失败：") + ex.Message);
             }
             finally
             {
@@ -3387,9 +3399,12 @@ namespace AuralDesk
         /// <summary>加载每日 30 首：调用账号专属系统歌单接口（dirid=202），任何登录账号通用。</summary>
         private async Task LoadDaily30Async()
         {
+            qqListGeneration++;
             qqTab = "daily30";
             qqSongs.Clear();
+            qqSongsFull.Clear();
             qqShownMids.Clear();
+            QqFilterBox.Text = "";
             QqEmptyHint.Visibility = Visibility.Collapsed;
             QqListTitle.Text = Lang.T("每日30首");
             QqListCountText.Text = Lang.T("正在加载…");
@@ -3403,19 +3418,14 @@ namespace AuralDesk
                     return;
                 }
                 var data = await qqApi.GetDaily30Async(euin);
-                foreach (var song in QqApiClient.ParseSongs(data))
-                {
-                    qqSongs.Add(song);
-                }
-                QqFilterBox.Text = "";
-                SyncQqSongsFull();
+                AppendQqSongsToModel(QqApiClient.ParseSongs(data), reset: true);
             }
             catch (Exception ex)
             {
                 SetQqStatus(false, Lang.T("加载每日30首失败：") + ex.Message);
             }
-            QqListCountText.Text = string.Format(Lang.F("{0} 首"), qqSongs.Count);
-            if (qqSongs.Count == 0)
+            QqListCountText.Text = string.Format(Lang.F("{0} 首"), qqSongsFull.Count);
+            if (qqSongsFull.Count == 0)
             {
                 QqEmptyHint.Text = Lang.T("暂无推荐");
                 QqEmptyHint.Visibility = Visibility.Visible;
@@ -3425,14 +3435,14 @@ namespace AuralDesk
         /// <summary>随机播放按钮：仅打开歌曲列表时可见；按下即随机打乱当前列表后播放。</summary>
         private async void RandomPlay_Click(object sender, RoutedEventArgs e)
         {
-            if (qqSongs.Count == 0) return;
+            if (qqSongs.Count == 0 && qqSongsFull.Count == 0) return;
             lastPlayStart = DateTime.UtcNow;
             StopOutput();
             List<QqSongItem> list;
             if (qqTab == "radar" || qqTab == "daily30")
             {
-                // 动态/每日列表即全量，直接打乱当前已加载列表
-                list = qqSongs.ToList();
+                // 动态/每日列表使用完整未过滤列表，避免开着搜索过滤时漏掉其余曲目
+                list = qqSongsFull.Count > 0 ? qqSongsFull.ToList() : qqSongs.ToList();
             }
             else
             {
@@ -3629,27 +3639,30 @@ namespace AuralDesk
             if (qqLoading)
                 return;
             qqLoading = true;
+            if (reset) qqListGeneration++;
+            var gen = qqListGeneration;
             try
             {
                 var page = reset ? 1 : qqPage + 1;
                 var data = await qqApi.GetFavSongsAsync(page, 30);
+                if (gen != qqListGeneration || qqTab != "fav")
+                    return;
                 var songs = QqApiClient.ParseSongs(data);
                 UpdateQqListCount(data);
-                if (reset)
-                    qqSongs.Clear();
                 foreach (var song in songs)
                 {
                     // 收藏列表里的歌必然是已收藏：先补进集合，避免集合同步前红心显示成空心
                     song.IsFav = true;
                     favMidSet.Add(song.Mid);
-                    qqSongs.Add(song);
                 }
+                if (reset) QqFilterBox.Text = "";
+                var added = AppendQqSongsToModel(songs, reset);
                 qqPage = page;
-                qqHasMore = QqApiClient.HasMore(data);
+                var total = GetQqTotal(data);
+                qqHasMore = songs.Count > 0 && (QqApiClient.HasMore(data) ||
+                    (total > 0 ? qqShownMids.Count < total : (added > 0 && songs.Count >= 30)));
                 QqListTitle.Text = Lang.T("我的收藏");
-                QqFilterBox.Text = "";
-                SyncQqSongsFull();
-                if (qqSongs.Count == 0)
+                if (qqSongsFull.Count == 0)
                 {
                     QqEmptyHint.Text = Lang.T("收藏列表为空");
                     QqEmptyHint.Visibility = Visibility.Visible;
@@ -3663,6 +3676,8 @@ namespace AuralDesk
             {
                 qqLoading = false;
             }
+            if (reset && qqHasMore && gen == qqListGeneration && qqTab == "fav")
+                _ = PreloadRemainingQqSongsAsync(gen, "fav", 0);
         }
 
         private async Task LoadQqPlaylistsAsync()
@@ -3722,22 +3737,25 @@ namespace AuralDesk
             if (currentPlaylistId <= 0 || qqLoading)
                 return;
             qqLoading = true;
+            if (reset) qqListGeneration++;
+            var gen = qqListGeneration;
+            var targetPlaylistId = currentPlaylistId;
             try
             {
                 var page = reset ? 1 : qqPage + 1;
-                var data = await qqApi.GetSonglistDetailAsync(currentPlaylistId, page, 30);
+                var data = await qqApi.GetSonglistDetailAsync(targetPlaylistId, page, 30);
+                if (gen != qqListGeneration || qqTab != "playlists" || currentPlaylistId != targetPlaylistId)
+                    return;
                 var songs = QqApiClient.ParseSongs(data);
                 UpdateQqListCount(data);
-                if (reset)
-                    qqSongs.Clear();
-                foreach (var song in songs)
-                    qqSongs.Add(song);
+                if (reset) QqFilterBox.Text = "";
+                var added = AppendQqSongsToModel(songs, reset);
                 qqPage = page;
-                qqHasMore = QqApiClient.HasMore(data);
+                var total = GetQqTotal(data);
+                qqHasMore = songs.Count > 0 && (QqApiClient.HasMore(data) ||
+                    (total > 0 ? qqShownMids.Count < total : (added > 0 && songs.Count >= 30)));
                 QqListTitle.Text = currentPlaylistName;
-                QqFilterBox.Text = "";
-                SyncQqSongsFull();
-                if (qqSongs.Count == 0)
+                if (qqSongsFull.Count == 0)
                 {
                     QqEmptyHint.Text = Lang.T("歌单为空");
                     QqEmptyHint.Visibility = Visibility.Visible;
@@ -3751,6 +3769,9 @@ namespace AuralDesk
             {
                 qqLoading = false;
             }
+            if (reset && qqHasMore && gen == qqListGeneration && qqTab == "playlists" &&
+                currentPlaylistId == targetPlaylistId)
+                _ = PreloadRemainingQqSongsAsync(gen, "playlists", targetPlaylistId);
         }
 
         private void QqBackToPlaylists_Click(object sender, RoutedEventArgs e)
@@ -3781,22 +3802,22 @@ namespace AuralDesk
             if (qqLoading)
                 return;
             qqLoading = true;
+            if (reset) qqListGeneration++;
+            var gen = qqListGeneration;
             try
             {
                 var page = reset ? 1 : qqPage + 1;
                 var data = await qqApi.SearchAsync(keyword, page, 30);
+                if (gen != qqListGeneration || qqTab != "search")
+                    return;
                 var songs = QqApiClient.ParseSongs(data);
                 UpdateQqListCount(data);
-                if (reset)
-                    qqSongs.Clear();
-                foreach (var song in songs)
-                    qqSongs.Add(song);
+                if (reset) QqFilterBox.Text = "";
+                AppendQqSongsToModel(songs, reset);
                 qqPage = page;
                 qqHasMore = songs.Count > 0;
                 QqListTitle.Text = string.Format(Lang.F("搜索：{0}"), keyword);
-                QqFilterBox.Text = "";
-                SyncQqSongsFull();
-                if (qqSongs.Count == 0)
+                if (qqSongsFull.Count == 0)
                 {
                     QqEmptyHint.Text = Lang.T("没有找到相关歌曲");
                     QqEmptyHint.Visibility = Visibility.Visible;
@@ -3819,12 +3840,75 @@ namespace AuralDesk
                 _ = LoadQqNextPageAsync();
         }
 
-        /// <summary>歌单内搜索：记录全量列表并应用当前关键字过滤。</summary>
+        /// <summary>
+        /// 歌单/收藏内维护完整底层列表：以 qqShownMids 去重追加到 qqSongsFull，
+        /// 再按当前过滤关键字与排序重建界面列表，防止分页或过滤互相覆盖丢歌。
+        /// </summary>
+        private int AppendQqSongsToModel(IEnumerable<QqSongItem> songs, bool reset)
+        {
+            if (reset)
+            {
+                qqSongsFull.Clear();
+                qqShownMids.Clear();
+            }
+            var added = 0;
+            foreach (var song in songs)
+            {
+                if (!qqShownMids.Add(song.Mid)) continue;
+                qqSongsFull.Add(song);
+                added++;
+            }
+            RebuildVisibleQqSongs();
+            return added;
+        }
+
         private void SyncQqSongsFull()
         {
-            qqSongsFull = qqSongs.ToList();
-            ApplyQqFilter();
+            RebuildVisibleQqSongs();
+        }
+
+        private void RebuildVisibleQqSongs()
+        {
+            var kw = QqFilterBox?.Text.Trim() ?? "";
+            IEnumerable<QqSongItem> view = string.IsNullOrEmpty(kw)
+                ? qqSongsFull
+                : qqSongsFull.Where(s =>
+                    s.Title.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
+                    s.Singer.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
+                    s.Album.Contains(kw, StringComparison.OrdinalIgnoreCase));
+            var list = view.ToList();
+            var sortKey = CurrentQqSortKey();
+            if (sortKey != "default")
+                ApplyQqSort(list, sortKey);
+            qqSongs.Clear();
+            foreach (var s in list)
+                qqSongs.Add(s);
             ApplyFavStateToLists();
+        }
+
+        /// <summary>打开歌单/收藏首屏后，后台自动把剩余页补齐进内存，保证列表内搜歌能搜全。</summary>
+        private async Task PreloadRemainingQqSongsAsync(int gen, string expectedTab, long expectedPlaylistId)
+        {
+            try
+            {
+                for (var step = 0; step < 100; step++)
+                {
+                    if (gen != qqListGeneration || qqTab != expectedTab) return;
+                    if (expectedTab == "playlists" && currentPlaylistId != expectedPlaylistId) return;
+                    if (!qqHasMore) return;
+                    if (qqLoading)
+                    {
+                        await Task.Delay(60);
+                        continue;
+                    }
+                    await LoadQqNextPageAsync();
+                    await Task.Delay(30);
+                }
+            }
+            catch
+            {
+                // 后台预加载失败不影响首屏交互和手动滚动翻页
+            }
         }
 
         /// <summary>拉取「我喜欢的音乐」列表，构建收藏 mid 集合并刷新各列表红心。</summary>
@@ -4093,34 +4177,13 @@ namespace AuralDesk
         private void ApplyQqFilter()
         {
             if (QqFilterBox == null) return;
-            var kw = QqFilterBox.Text.Trim();
-            if (string.IsNullOrEmpty(kw)) return;
-            qqSongs.Clear();
-            foreach (var s in qqSongsFull)
-            {
-                if (s.Title.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
-                    s.Singer.Contains(kw, StringComparison.OrdinalIgnoreCase))
-                {
-                    qqSongs.Add(s);
-                }
-            }
+            RebuildVisibleQqSongs();
         }
 
         private void QqFilter_Changed(object sender, TextChangedEventArgs e)
         {
             if (!loaded) return;
-            if (string.IsNullOrEmpty(QqFilterBox.Text.Trim()))
-            {
-                if (qqSongs.Count != qqSongsFull.Count)
-                {
-                    qqSongs.Clear();
-                    foreach (var s in qqSongsFull) qqSongs.Add(s);
-                }
-            }
-            else
-            {
-                ApplyQqFilter();
-            }
+            RebuildVisibleQqSongs();
         }
 
         // ---------------- 在线搜索（单曲/专辑/歌手） ----------------
@@ -4304,16 +4367,30 @@ namespace AuralDesk
         private async Task LoadSingerSongsAsync(bool reset)
         {
             if (qqSingerLoading) return;
+            if (!reset && !qqSingerHasMore) return;
             qqSingerLoading = true;
             try
             {
                 var page = reset ? 1 : qqSingerPage + 1;
                 var data = await qqApi.GetSingerSongsAsync(currentSingerMid, page, 30);
                 var songs = QqApiClient.ParseSongs(data);
-                if (reset) qqSingerSongs.Clear();
-                foreach (var s in songs) qqSingerSongs.Add(s);
+                if (reset)
+                {
+                    qqSingerSongsFull.Clear();
+                    qqSingerShownMids.Clear();
+                }
+                var added = 0;
+                foreach (var s in songs)
+                {
+                    if (qqSingerShownMids.Add(s.Mid))
+                    {
+                        qqSingerSongsFull.Add(s);
+                        added++;
+                    }
+                }
                 qqSingerPage = page;
-                qqSingerSongsFull = qqSingerSongs.ToList();
+                var total = GetQqTotal(data);
+                qqSingerHasMore = songs.Count > 0 && (total > 0 ? qqSingerShownMids.Count < total : added > 0);
                 ApplySingerFilter();
                 ApplyFavStateToLists();
             }
@@ -4453,6 +4530,7 @@ namespace AuralDesk
 
         private async Task OpenAlbumAsync(QqAlbumInfo album)
         {
+            qqListGeneration++;
             currentAlbumMid = album.AlbumMid;
             currentPlaylistName = album.Name;
             qqTab = "album";
@@ -4469,37 +4547,55 @@ namespace AuralDesk
             UpdateRandomPlayVisibility();
         }
 
+        /// <summary>按专辑官方碟号与音轨号（index_cd, index_album）稳定升序排列；缺序号时保持原顺序。</summary>
+        private static void SortAlbumSongs(List<QqSongItem> list)
+        {
+            if (list.Count <= 1 || !list.Any(s => s.IndexAlbum > 0 || s.IndexCd > 0))
+                return;
+            var ordered = list
+                .OrderBy(s => s.IndexCd > 0 ? s.IndexCd : 0)
+                .ThenBy(s => s.IndexAlbum > 0 ? s.IndexAlbum : int.MaxValue)
+                .ToList();
+            list.Clear();
+            list.AddRange(ordered);
+        }
+
         private async Task LoadQqAlbumSongsAsync(bool reset)
         {
             try
             {
-                // GetAlbumSongList 接口返回倒序：一次性拉取全部曲目后整体反转，恢复专辑正序
+                // GetAlbumSongList 接口按热度/非固定顺序返回：拉取全部曲目后按 (index_cd, index_album) 排成专辑正序
                 var all = new List<QqSongItem>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (var p = 1; p <= 50; p++)
                 {
                     var data = await qqApi.GetAlbumSongsAsync(currentAlbumMid, p, 100);
                     var batch = QqApiClient.ParseSongs(data);
                     if (batch.Count == 0)
                         break;
-                    all.AddRange(batch);
+                    var added = 0;
+                    foreach (var s in batch)
+                    {
+                        if (seen.Add(s.Mid))
+                        {
+                            all.Add(s);
+                            added++;
+                        }
+                    }
                     var total = GetQqTotal(data);
                     if (total > 0 && all.Count >= total)
                         break;
-                    if (batch.Count < 100)
+                    if (batch.Count < 100 || added == 0)
                         break;
                 }
-                all.Reverse();
-                qqSongs.Clear();
-                qqShownMids.Clear();
-                foreach (var song in all)
-                    qqSongs.Add(song);
+                SortAlbumSongs(all);
+                QqFilterBox.Text = "";
+                AppendQqSongsToModel(all, reset: true);
                 qqPage = 1;
                 qqHasMore = false;
                 QqListTitle.Text = currentPlaylistName;
-                QqFilterBox.Text = "";
-                SyncQqSongsFull();
-                QqListCountText.Text = string.Format(Lang.F("{0} 首"), qqSongs.Count);
-                if (qqSongs.Count == 0)
+                QqListCountText.Text = string.Format(Lang.F("{0} 首"), qqSongsFull.Count);
+                if (qqSongsFull.Count == 0)
                 {
                     QqEmptyHint.Text = Lang.T("专辑为空");
                     QqEmptyHint.Visibility = Visibility.Visible;
@@ -4515,11 +4611,32 @@ namespace AuralDesk
         {
             try
             {
-                var data = await qqApi.GetFavAlbumsAsync(1, 30);
-                LogQqDebug("收藏专辑返回: " + data.ToString().Length + " 字符, 前 600: " +
-                           data.ToString().Substring(0, Math.Min(600, data.ToString().Length)));
+                var parsed = new List<QqAlbumInfo>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (var page = 1; page <= 20; page++)
+                {
+                    var data = await qqApi.GetFavAlbumsAsync(page, 50);
+                    if (page == 1)
+                    {
+                        LogQqDebug("收藏专辑返回: " + data.ToString().Length + " 字符, 前 600: " +
+                                   data.ToString().Substring(0, Math.Min(600, data.ToString().Length)));
+                    }
+                    var batch = QqApiClient.ParseAlbums(data);
+                    if (batch.Count == 0) break;
+                    var added = 0;
+                    foreach (var a in batch)
+                    {
+                        if (seen.Add(a.AlbumMid))
+                        {
+                            parsed.Add(a);
+                            added++;
+                        }
+                    }
+                    var total = GetQqTotal(data);
+                    if (total > 0 && parsed.Count >= total) break;
+                    if (added == 0 || !QqApiClient.HasMore(data) && batch.Count < 50 && total <= 0) break;
+                }
                 qqAlbums.Clear();
-                var parsed = QqApiClient.ParseAlbums(data);
                 LogQqDebug("收藏专辑解析: " + parsed.Count + " 张; 首张 Singer=[" +
                            (parsed.Count > 0 ? parsed[0].Singer : "空") + "] 日期=[" +
                            (parsed.Count > 0 ? parsed[0].Date : "空") + "]");
@@ -4656,8 +4773,8 @@ namespace AuralDesk
             }
             else if (qqTab == "radar" || qqTab == "daily30")
             {
-                // 动态/每日列表即全量，已加载列表就是显示顺序
-                source = new List<QqSongItem>(qqSongs);
+                // 动态/每日列表使用完整未过滤列表，避免开着搜索过滤点歌时队列只剩筛选结果
+                source = qqSongsFull.Count > 0 ? new List<QqSongItem>(qqSongsFull) : new List<QqSongItem>(qqSongs);
             }
             else
             {
@@ -5260,9 +5377,9 @@ namespace AuralDesk
             {
                 var target = queueTracks.FirstOrDefault(t => !string.IsNullOrEmpty(t.QqMid) && t.QqMid == track.QqMid) ?? track;
                 var curIdx = queueTracks.IndexOf(target);
-                // 下载期间播放可能已推进：该歌不再位于当前/相邻位置则视为过时，删除文件
+                // 下载期间播放可能已推进或队列已被替换（curIdx < 0）：不再处于当前/相邻位置则视为过时，删除文件
                 var span = Math.Max(1, settings.PrecacheCount) + 1;
-                var near = curIdx == currentQueueIndex || Math.Abs(curIdx - currentQueueIndex) <= span;
+                var near = curIdx >= 0 && (curIdx == currentQueueIndex || Math.Abs(curIdx - currentQueueIndex) <= span);
                 if (near)
                 {
                     target.Path = result.Value.File;
@@ -5281,8 +5398,31 @@ namespace AuralDesk
         }
 
         /// <summary>下载 QQ 歌曲到缓存目录并解密，返回 (文件路径, 音质描述)。失败返回 null。</summary>
-        /// <remarks>按音质档位循环：Hi-Res(RSM1) 下载/解密失败时自动降级到无损/普通/标准。</remarks>
+        /// <remarks>按音质档位循环：同 mid 并发请求复用同一次下载任务；仅在确认存在 Hi-Res 时请求 RSM1。</remarks>
         private async Task<(string File, string QualityName)?> DownloadQqSongAsync(QqSongItem song, QueueTrack? progressTrack)
+        {
+            if (string.IsNullOrEmpty(song.Mid))
+                return await DownloadQqSongCoreAsync(song, progressTrack);
+
+            if (inflightDownloads.TryGetValue(song.Mid, out var existing))
+                return await existing;
+
+            var task = DownloadQqSongCoreAsync(song, progressTrack);
+            var registered = inflightDownloads.GetOrAdd(song.Mid, task);
+            if (!ReferenceEquals(registered, task))
+                return await registered;
+
+            try
+            {
+                return await task;
+            }
+            finally
+            {
+                inflightDownloads.TryRemove(new KeyValuePair<string, Task<(string File, string QualityName)?>>(song.Mid, task));
+            }
+        }
+
+        private async Task<(string File, string QualityName)?> DownloadQqSongCoreAsync(QqSongItem song, QueueTrack? progressTrack)
         {
             // 音质档（白名单）：Hi-Res=RSM1 加密FLAC(26, 原生96k/24bit) > 无损=F000 FLAC(7) > 普通=MP3 320(12) > 标准=MP3 128(13)
             // （不用 OGG640：HQPlayer 不支持 Ogg/Vorbis，下载了也放不了）
@@ -5294,10 +5434,23 @@ namespace AuralDesk
                 _ => (new[] { 12, 13 }, new[] { "普通", "标准" })
             };
             LogQqDebug(string.Format(Lang.F("QQ 获取音源: {0} / {1} / mid={2}"), song.Title, song.Singer, song.Mid));
+            if (QqApiQualityCombo.SelectedIndex == 0 && !song.HasFileMeta)
+                await qqApi.PopulateSongFileMetaAsync(song);
+
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 for (var i = 0; i < chain.Length; i++)
                 {
+                    if (chain[i] == 26 && song.HasFileMeta && !song.HasHiRes)
+                    {
+                        LogQqDebug("跳过 Hi-Res（元数据无 Hi-Res 音源）: " + song.Title);
+                        continue;
+                    }
+                    if (chain[i] == 7 && song.HasFileMeta && !song.HasHiRes && song.SizeFlac == 0)
+                    {
+                        LogQqDebug("跳过无损（元数据无 FLAC 音源）: " + song.Title);
+                        continue;
+                    }
                     SetStatus(string.Format(Lang.F("QQ 获取音源…（{0}）"), song.Title));
                     SongUrlResult? urlInfo;
                     try
@@ -5397,28 +5550,16 @@ namespace AuralDesk
                 LogQqDebug(string.Format(Lang.F("下载完成: {0} 字节"), bytes.Length));
                 lock (qqDownloadProgress) qqDownloadProgress.Remove(song.Mid);
                 if (progressTrack != null)
+                {
                     progressTrack.DownloadProgress = 1.0;
-                var audioInfo = QqApiClient.ParseAudioInfo(bytes, urlInfo.Filename);
-                if (!string.IsNullOrEmpty(audioInfo))
-                {
-                    // 档位按实际音源判定：FLAC>48k=Hi-Res；FLAC≤48k=无损；MP3=普通（不依赖请求链）
-                    qualityName = ClassifyQualityName(audioInfo, qualityName);
-                    qualityName += " · " + audioInfo;
-                    LogQqDebug(string.Format(Lang.F("实际音质: {0}"), audioInfo));
-                }
-                if (progressTrack != null)
-                {
                     _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
                     {
                         try { UpdateQqRowProgress(song, 1.0); }
                         catch { }
                     }));
                     _ = DelayHideQqRowProgressAsync(300, song);
-                    if (progressTrack != null)
-                    {
-                        ShowQueueRowProgress(progressTrack, 1.0);
-                        _ = HideQueueRowProgressDelayedAsync(progressTrack, 300);
-                    }
+                    ShowQueueRowProgress(progressTrack, 1.0);
+                    _ = HideQueueRowProgressDelayedAsync(progressTrack, 300);
                 }
 
                 var dot = urlInfo.Filename.LastIndexOf('.');
@@ -5473,9 +5614,18 @@ namespace AuralDesk
                     {
                         LogQqDebug("下载文件仍为加密格式（解密失败），跳过: " + song.Title);
                         if (progressTrack != null) HideQueueRowProgress(progressTrack);
+                        try { Directory.Delete(tmpOutDir, true); } catch { }
                         return null;
                     }
-                    try { Directory.Delete(tmpOutDir, true); } catch { }
+                }
+
+                // 在解密完成后再解析音频头信息，避免在密文里误撞出假 MP3 帧头导致音质显示错乱
+                var audioInfo = QqApiClient.ParseAudioInfo(bytes, "." + ext);
+                if (!string.IsNullOrEmpty(audioInfo))
+                {
+                    qualityName = ClassifyQualityName(audioInfo, qualityName);
+                    qualityName += " · " + audioInfo;
+                    LogQqDebug(string.Format(Lang.F("实际音质: {0}"), audioInfo));
                 }
 
                 Directory.CreateDirectory(CacheDir);
@@ -5502,7 +5652,9 @@ namespace AuralDesk
                     return (oggFile, qualityName);
                 }
                 var file = Path.Combine(CacheDir, $"{song.Mid}_{SanitizeFileName(song.Title)}.{ext}");
-                await File.WriteAllBytesAsync(file, bytes);
+                var tmpOut = Path.Combine(CacheDir, $"{song.Mid}_{DateTime.Now:HHmmssfff}.tmp.{ext}");
+                await File.WriteAllBytesAsync(tmpOut, bytes);
+                File.Move(tmpOut, file, overwrite: true);
                 LogQqDebug(string.Format(Lang.F("已缓存: {0} ({1} 字节)"), file, bytes.Length));
                 // 之前降级下载留下的低音质副本（比如 mp3）要删掉，否则下次缓存命中会挑到旧的
                 RemoveLowerQualitySiblings(CacheDir, song.Mid, file);
@@ -5619,8 +5771,26 @@ namespace AuralDesk
             try
             {
                 using var fs = File.OpenRead(path);
-                var head = new byte[65536];
-                var n = fs.Read(head, 0, head.Length);
+                var readLen = 65536;
+                var head10 = new byte[10];
+                if (fs.Read(head10, 0, 10) == 10 &&
+                    head10[0] == (byte)'I' && head10[1] == (byte)'D' && head10[2] == (byte)'3')
+                {
+                    var id3Size = ((head10[6] & 0x7F) << 21) | ((head10[7] & 0x7F) << 14)
+                                | ((head10[8] & 0x7F) << 7) | (head10[9] & 0x7F);
+                    // 内嵌高清封面常让 ID3v2 超过 64KB，按标签长度补足读取缓冲以免只识别成 "MP3"
+                    readLen = Math.Clamp(10 + id3Size + 16384, 65536, 2 * 1024 * 1024);
+                }
+                fs.Position = 0;
+                var head = new byte[readLen];
+                var totalRead = 0;
+                while (totalRead < head.Length)
+                {
+                    var n = fs.Read(head, totalRead, head.Length - totalRead);
+                    if (n <= 0) break;
+                    totalRead += n;
+                }
+                if (totalRead < head.Length) Array.Resize(ref head, totalRead);
                 var info = QqApiClient.ParseAudioInfo(head, path);
                 LogQqDebug(string.Format("缓存音质: {0} -> {1}", Path.GetFileName(path), info ?? "无法识别"));
                 if (!string.IsNullOrEmpty(info) && !track.Source.Contains(info))
@@ -5798,11 +5968,22 @@ namespace AuralDesk
                     _ => 512
                 };
                 var limitBytes = (long)limitMb * 1024 * 1024;
-                var currentPath = currentQueueIndex >= 0 && currentQueueIndex < queueTracks.Count
-                    ? queueTracks[currentQueueIndex].Path
-                    : null;
+                // 保护当前正在播放及紧邻的已预缓存曲目，避免刚预缓存好下一首就被上限清理删掉
+                var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (currentQueueIndex >= 0 && currentQueueIndex < queueTracks.Count)
+                {
+                    var ahead = Math.Max(1, settings.PrecacheCount);
+                    var startIdx = Math.Max(0, currentQueueIndex - 1);
+                    var endIdx = Math.Min(queueTracks.Count - 1, currentQueueIndex + ahead);
+                    for (var idx = startIdx; idx <= endIdx; idx++)
+                    {
+                        var p = queueTracks[idx].Path;
+                        if (!string.IsNullOrEmpty(p))
+                            protectedPaths.Add(p);
+                    }
+                }
                 var files = Directory.GetFiles(CacheDir)
-                    .Where(f => !string.Equals(f, currentPath, StringComparison.OrdinalIgnoreCase))
+                    .Where(f => !protectedPaths.Contains(f))
                     .OrderBy(f => File.GetLastWriteTimeUtc(f))
                     .ToList();
                 long total = files.Sum(f => new FileInfo(f).Length);
@@ -5842,49 +6023,94 @@ namespace AuralDesk
             catch { }
         }
 
-        /// <summary>分页拉取当前 QQ 列表全量（随机/整单播放用），页间并行加速。</summary>
+        /// <summary>分页拉取当前 QQ 列表全量（随机/整单播放用），按真实返回页大小补齐避免尾部被截断。</summary>
         private async Task<List<QqSongItem>> LoadEntireQqListAsync()
         {
-            // 无限推荐/每日推荐：已加载列表即全量（无限推荐边播边续载），无需重新分页
+            // 无限推荐/每日推荐：直接使用完整未过滤列表，无需重新分页
             if (qqTab == "radar" || qqTab == "daily30")
-                return new List<QqSongItem>(qqSongs);
+                return qqSongsFull.Count > 0 ? new List<QqSongItem>(qqSongsFull) : new List<QqSongItem>(qqSongs);
+            // 专辑/歌单/收藏若已全量加载完，直接复用内存中的完整列表
+            if ((qqTab == "album" || qqTab == "fav" || qqTab == "playlists") &&
+                !qqHasMore && qqSongsFull.Count > 0 && (qqListTotal <= 0 || qqSongsFull.Count >= qqListTotal))
+            {
+                var cached = new List<QqSongItem>(qqSongsFull);
+                if (qqTab == "album") SortAlbumSongs(cached);
+                return cached;
+            }
             var all = new List<QqSongItem>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                const int num = 200;
-                var first = await FetchQqPageAsync(1, num);
+                const int requestNum = 100;
+                var first = await FetchQqPageAsync(1, requestNum);
                 var songs = QqApiClient.ParseSongs(first);
-                all.AddRange(songs);
+                foreach (var s in songs)
+                {
+                    if (seen.Add(s.Mid))
+                        all.Add(s);
+                }
                 if (songs.Count == 0)
-                {
-                    if (qqTab == "album") all.Reverse();
                     return all;
-                }
+
                 var total = GetQqTotal(first);
-                if (total <= songs.Count || total <= 0)
+                var actualPageSize = Math.Max(1, songs.Count);
+                if (total > all.Count)
                 {
-                    if (qqTab == "album") all.Reverse();
-                    return all;
-                }
-                var pages = Math.Min((int)Math.Ceiling(total / (double)num), 16);
-                SetStatus(string.Format(Lang.F("正在加载整个歌单…（1/{0}）"), pages));
-                var tasks = new List<Task<JsonElement>>();
-                for (var page = 2; page <= pages; page++)
-                    tasks.Add(FetchQqPageAsync(page, num));
-                var results = await Task.WhenAll(tasks);
-                for (var i = 0; i < results.Length; i++)
-                {
-                    all.AddRange(QqApiClient.ParseSongs(results[i]));
-                    SetStatus(string.Format(Lang.F("正在加载整个歌单…（{0}/{1}）"), i + 2, pages));
+                    // 用第 1 页实际返回的条数算总页数，避免请求 200 实际只回 30/50 导致按 200 算少页而漏歌
+                    var estPages = Math.Min((int)Math.Ceiling(total / (double)actualPageSize), 60);
+                    SetStatus(string.Format(Lang.F("正在加载整个歌单…（1/{0}）"), estPages));
+                    for (var start = 2; start <= estPages;)
+                    {
+                        var end = Math.Min(estPages, start + 5);
+                        var tasks = new List<Task<JsonElement>>();
+                        for (var p = start; p <= end; p++)
+                            tasks.Add(FetchQqPageAsync(p, requestNum));
+                        var results = await Task.WhenAll(tasks);
+                        var batchAny = false;
+                        for (var i = 0; i < results.Length; i++)
+                        {
+                            foreach (var s in QqApiClient.ParseSongs(results[i]))
+                            {
+                                if (seen.Add(s.Mid))
+                                {
+                                    all.Add(s);
+                                    batchAny = true;
+                                }
+                            }
+                        }
+                        SetStatus(string.Format(Lang.F("正在加载整个歌单…（{0}/{1}）"), end, estPages));
+                        start = end + 1;
+                        if (!batchAny) break;
+                    }
+
+                    // 兜底：若中途每页条数波动仍未满 total，继续顺序补页直到无新增
+                    var extraPage = estPages + 1;
+                    while (all.Count < total && extraPage <= 100)
+                    {
+                        var data = await FetchQqPageAsync(extraPage, requestNum);
+                        var batch = QqApiClient.ParseSongs(data);
+                        if (batch.Count == 0) break;
+                        var added = 0;
+                        foreach (var s in batch)
+                        {
+                            if (seen.Add(s.Mid))
+                            {
+                                all.Add(s);
+                                added++;
+                            }
+                        }
+                        if (added == 0) break;
+                        extraPage++;
+                    }
                 }
             }
             catch (Exception ex)
             {
                 SetStatus(Lang.T("加载整个歌单失败：") + ex.Message);
             }
-            // 专辑接口返回倒序，整体反转恢复正序（与专辑列表展示一致）
+            // 专辑按官方 (index_cd, index_album) 排序
             if (qqTab == "album")
-                all.Reverse();
+                SortAlbumSongs(all);
             return all;
         }
 
@@ -5954,13 +6180,7 @@ namespace AuralDesk
         private void QqSort_Changed(object sender, SelectionChangedEventArgs e)
         {
             if (!loaded) return;
-            var key = CurrentQqSortKey();
-            if (key == "default")
-            {
-                // 默认 = 接口顺序（收藏即按添加时间倒序）
-                return;
-            }
-            ApplyQqSort(qqSongs, key);
+            RebuildVisibleQqSongs();
         }
 
         private static double ParseDuration(string d)
